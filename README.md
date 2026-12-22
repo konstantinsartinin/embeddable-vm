@@ -8,6 +8,8 @@ A small bytecode VM for remote integrity checks: the server sends a program, the
 
 It's a proof of concept: the transport is yours to bring.
 
+> **Writeup:** [My two interpreters agreed on everything except how to fail](https://sartin.in/posts/two-interpreters.html)
+
 ## How it works
 
 ![Server and client round trip](docs/flow.svg)
