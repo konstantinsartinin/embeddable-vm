@@ -43,7 +43,7 @@ namespace Vm
 		OP_COUNT
 	};
 
-	// Change it per release (both sides must use the same seed). Wire byte = kEncode[op]; every other byte value fails.
+	// Change it per release (csharp/Vm.cs must use the same seed). Wire byte = kEncode[op]; every other byte value fails.
 	constexpr uint64_t kSeed = 0x756EED80F6225A3Dull;
 
 	// Fisher-Yates over 0..255 driven by splitmix64(kSeed); the server reproduces it to get its encode table.

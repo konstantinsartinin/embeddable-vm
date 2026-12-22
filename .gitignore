@@ -1,3 +1,9 @@
 *.obj
 *.exe
 a.out
+/host
+bin/
+obj/
+.vs/
+.idea/
+*.user

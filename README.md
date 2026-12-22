@@ -1,65 +1,107 @@
-# embeddable-vm
+![embeddable-vm — bytecode VM for remote integrity checks](docs/hero.svg)
 
-A proof-of-concept bytecode VM for remote integrity checks, in two C++20 files with no dependencies. Drop `vm.h` and `vm.cpp` into a project and call one function.
+A small bytecode VM for remote integrity checks: the server sends a program, the client runs it over its own memory and answers with a hash. The client half is **two C++20 files** you drop into a project; the server half is **one C# file** with an assembler and a matching interpreter. Zero dependencies.
 
-A server sends a small program; the host process runs it and answers with a hash plus any values the program emitted. The server runs the same program over its own copy of the binaries, so it knows what the answer should be. New checks are new bytecode, not a new client build.
+- **New check, same client:** a check is bytecode, so adding one doesn't mean shipping a build.
+- **Look, don't touch:** there is no store instruction and no way to call out. Every run stops after 2^18 instructions.
+- **Two interpreters, one answer:** about 19,000 random programs go through both the C++ and the C#, and every hash, value, and failure has to match.
+
+It's a proof of concept: the transport is yours to bring.
 
 ## How it works
 
-- **24 instructions, 8 registers of 64 bits.** Loads, ALU ops, shifts, jumps, memory reads, `MIX` (fold a register into the hash) and `EMIT` (append a register to the reply). The full table is in [`vm.h`](vm.h).
-- **Read-only.** There is no store instruction and no way to call out.
-- **Bounded.** A run stops after 2^18 instructions, and `EMIT` stops at the size of your buffer.
-- **Failures are answers.** Truncated code, an unknown byte, a wild jump or (with MSVC) an unreadable address returns `ok = false` and the offset of the instruction that failed.
-- **Shuffled opcodes.** `kSeed` permutes the opcode bytes at compile time, so changing it changes the wire format. Both sides need the same seed.
-- **Nonce.** It seeds the hash, so an old hash cannot be replayed for a new request.
+![Server and client round trip](docs/flow.svg)
+
+- **The server knows the answer first:** it runs the same program over a clean copy of the binary, then compares.
+- **Nonce:** seeds the hash, so yesterday's answer is no use today.
+- **Shuffled opcodes:** a compile-time seed permutes the opcode bytes. Change it in `cpp/vm.h` and `csharp/Vm.cs` together, and old bytecode stops making sense.
+- **Failures are answers too:** truncated code, an unknown byte, or a wild jump returns `ok = false` and the offset of the instruction that failed.
 
 ## Usage
 
-```cpp
-#include "vm.h"
-#include <cstdio>
+**Server (C#):** build a program that hashes the image 4 bytes at a time, and work out the right answer.
 
-int main()
-{
-	using namespace Vm;
+```csharp
+using EmbeddableVm;
 
-	// r0 = modBases[0]; r1 = first 2 bytes there; hash them, return them
-	const uint8_t program[] = {
-		kEncode[MODBASE], 0, 0,
-		kEncode[RD16], 1, 0,
-		kEncode[MIX], 1,
-		kEncode[EMIT], 1,
-		kEncode[END],
-	};
+byte[] program = new Asm()
+    .Do(Op.ModBase, 0, 0)              // r0 = image base
+    .Ldi(1, (ulong)image.Length / 4)   // r1 = words left
+    .Ldi(2, 4)
+    .Label("next")
+    .Do(Op.Rd32, 3, 0)                 // r3 = *r0
+    .Do(Op.Mix, 3)                     // fold r3 into the hash
+    .Do(Op.Add, 0, 2)
+    .Do(Op.Dec, 1)
+    .Jnz(1, "next")
+    .Do(Op.End)
+    .Build();
 
-	static const char image[] = "MZ";
-	const uint64_t bases[] = { reinterpret_cast<uint64_t>(image) };
-	uint64_t out[kMaxEmit];
-
-	const Result r = Run(program, sizeof program, /*nonce*/ 42, bases, 1, out, kMaxEmit);
-	std::printf("ok=%d emitted=%u first=%llx\n", r.ok, r.emitted, (unsigned long long)out[0]); // ok=1 emitted=1 first=5a4d
-}
+const ulong Base = 0x140000000; // any address: this program never hashes a pointer
+Result expected = Vm.Run(program, nonce, [Base], Vm.Image(Base, image));
 ```
 
-`vm_test.cpp` has a small assembler (`Asm`) with labels for loops.
+**Client (C++):** run whatever arrives and send the result back.
+
+```cpp
+#include "vm.h"
+
+const uint64_t bases[] = { imageBase };
+uint64_t out[Vm::kMaxEmit];
+
+const Vm::Result r = Vm::Run(program, size, nonce, bases, 1, out, Vm::kMaxEmit);
+// reply with r.ok, r.hash and the first r.emitted values of out
+```
+
+Then `answer.Matches(expected)` on the server settles it.
+
+`image` has to be the bytes as they sit in **memory**. A loader maps sections and applies relocations, so for a real executable either lay the file out the same way or stick to ranges the loader leaves alone.
+
+## Instructions
+
+8 registers of 64 bits, one hash accumulator.
+
+| Instructions | What they do |
+|---|---|
+| `LDI` `MOV` | Load a constant, copy a register |
+| `MODBASE` | Base address of a module, from the list the client passes in |
+| `TEB` | Windows thread block, for walking the loader's module list (0 without x64 MSVC) |
+| `RD8` `RD16` `RD32` `RD64` | Read memory |
+| `ADD` `SUB` `MUL` `XOR` `OR` `AND` `SHL` `SHR` `ROL` `DEC` | Arithmetic |
+| `JMP` `JZ` `JNZ` | Relative jumps |
+| `MIX` | Fold a register into the hash |
+| `EMIT` | Append a register to the answer |
+| `END` | Finish and return the hash |
+
+Operands and encoding are in [`cpp/vm.h`](cpp/vm.h).
 
 ## Limits
 
-- **Reads are only fault-safe with MSVC**, which has SEH. Built with GCC or Clang on Linux, a bad address crashes the process.
-- **Programs can read anything the process can.** Authenticate where they come from.
-- **Little-endian, 64-bit** hosts only.
-- **The seed is obfuscation, not a secret.** It ships in the binary, and someone who controls the client can fake the answers. This raises the cost of tampering; it does not prove integrity.
-- The transport and the server side are not included.
+- **It raises the cost of tampering; it doesn't prove integrity.** The seed ships in the client, and whoever controls the client can fake the answers.
+- **Bad reads are only caught with MSVC**, through SEH. With GCC or Clang, a bad address crashes the process.
+- **Programs can read anything the process can.** Authenticate the server that sends them.
+- **`TEB` has no reference value:** the C# interpreter throws on it, so check those answers by hand.
+- **Little-endian, 64-bit** clients only.
 
-## Test
+## Tests
+
+Needs a C++20 compiler and the .NET 10 SDK.
 
 ```bash
-g++ -std=c++20 vm_test.cpp vm.cpp && ./a.out
+g++ -std=c++20 cpp/vm_test.cpp cpp/vm.cpp && ./a.out
+g++ -std=c++20 -O2 cpp/host.cpp cpp/vm.cpp -o host
+dotnet run --project csharp -- ./host
 ```
 
+With MSVC, from a developer prompt:
+
 ```bat
-cl /std:c++20 /EHsc vm_test.cpp vm.cpp && .\vm_test
+cl /std:c++20 /EHsc cpp\vm_test.cpp cpp\vm.cpp && .\vm_test
+cl /std:c++20 /EHsc cpp\host.cpp cpp\vm.cpp
+dotnet run --project csharp -- .\host.exe
 ```
+
+The last command plays the server against a real C++ process: a clean image passes, one flipped bit is caught, then the random programs run.
 
 ## Licence
 
